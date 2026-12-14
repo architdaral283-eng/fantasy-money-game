@@ -83,21 +83,57 @@ async function pinState(db: ReturnType<typeof supabaseService>) {
 }
 
 /** Edit the pinned panel; recreate + re-pin if gone. */
+/**
+ * Keep the pinned panel current. It is EDITED in place, every five-minute
+ * tick, which is why it is the one group surface that costs nothing.
+ *
+ * Posting a replacement is the exception, not the fallback. Until 14 Dec any
+ * failed edit triggered one — including a network timeout, which botRaw
+ * reports as null — so a blip on any of the ~288 daily edits produced a
+ * fresh pinned table. Those bypass sendGroup, so neither quiet hours nor the
+ * daily ceiling could stop them, and nothing recorded them.
+ *
+ * Now a replacement needs TWO things: Telegram saying the message is
+ * genuinely unreachable, and no replacement in the last hour. The hour is
+ * belt and braces — if the classification is ever wrong again, the damage is
+ * one message an hour instead of one every five minutes.
+ */
+const PIN_REPOST_COOLDOWN_MS = 60 * 60 * 1000;
+
 export async function refreshPin(db: ReturnType<typeof supabaseService>): Promise<void> {
   const gid = await groupId(db);
   if (!gid) return;
   const text = await pinState(db);
   const { data: cfg } = await db.from('config').select('value').eq('key', 'pinned_message_id').single();
-  const mid = (cfg?.value as { id?: number })?.id;
+  const saved = cfg?.value as { id?: number; repostedAt?: string } | null;
+  const mid = saved?.id;
+
   if (mid) {
-    const ok = await editText(gid, mid, text, pinKeyboard());
-    if (ok) return;
+    const outcome = await editText(gid, mid, text, pinKeyboard());
+    if (outcome === 'edited') return;
+    // Not reachable right now, but not known to be gone either. Do nothing;
+    // the next tick is five minutes away and will try again.
+    if (outcome === 'unknown') return;
   }
+
+  const since = Date.parse(saved?.repostedAt ?? '');
+  if (Number.isFinite(since) && Date.now() - since < PIN_REPOST_COOLDOWN_MS) return;
+
   const sent = await sendHtml(gid, text, pinKeyboard());
-  if (sent) {
-    await pinMessage(gid, sent);
-    await db.from('config').upsert({ key: 'pinned_message_id', value: { id: sent } }, { onConflict: 'key' });
-  }
+  if (!sent) return;
+  await pinMessage(gid, sent);
+  await db.from('config').upsert(
+    { key: 'pinned_message_id', value: { id: sent, repostedAt: new Date().toISOString() } },
+    { onConflict: 'key' },
+  );
+  // Logged so a repeat of this is visible in the data next time rather than
+  // only in the group. template_key 'pin' is outside the ceiling's count, so
+  // recording it cannot itself suppress a real message.
+  await db.from('notifications').insert({
+    player_id: null, channel: 'telegram', template_key: 'pin',
+    payload: { reason: 'edit reported the pinned message unreachable' },
+    status: 'SENT', provider_message_id: String(sent),
+  }).then(() => undefined, () => undefined);
 }
 
 async function tgApi(method: string, body: object) {

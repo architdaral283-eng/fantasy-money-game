@@ -165,19 +165,45 @@ export async function answerCallback(id: string, text?: string, alert = false): 
   await botCall('answerCallbackQuery', { callback_query_id: id, ...(text ? { text, show_alert: alert } : {}) });
 }
 
+/**
+ * What an edit attempt told us. THREE answers, not two.
+ *
+ * 'unknown' is the one that matters. api.telegram.org times out from time to
+ * time and botRaw turns that into null; a 429 or a 5xx looks much the same.
+ * None of those mean the message is gone, but the old boolean collapsed them
+ * into "false", and refreshPin reads false as "post a new pinned panel".
+ * refreshPin runs every five minutes, so roughly 288 edits a day: even a one
+ * percent blip rate is two or three brand-new pinned tables a day, at
+ * irregular times, bypassing the daily ceiling and logged nowhere. That is
+ * exactly what Archit was seeing on 13 and 14 December.
+ *
+ * The asymmetry decides the default: skipping a refresh costs nothing,
+ * because another one follows in five minutes. Reposting wrongly is spam.
+ * So anything short of Telegram actually saying the message is unreachable
+ * is treated as "try again later".
+ */
+export type EditOutcome = 'edited' | 'gone' | 'unknown';
+
+/** Telegram's ways of saying the message cannot be reached any more. */
+const EDIT_GONE = /message to edit not found|message can't be edited|message_id_invalid|chat not found|bot was kicked|bot is not a member|have no rights to send|not enough rights/i;
+
+/** Pure: a Telegram reply to editMessageText, classified. Tested. */
+export function editOutcome(j: BotReply | null): EditOutcome {
+  if (!j) return 'unknown';                 // network error — we learned nothing
+  if (j.ok) return 'edited';
+  const why = j.description ?? '';
+  // The panel already says exactly this. Nothing to do, and nothing wrong.
+  if (/not modified/i.test(why)) return 'edited';
+  if (EDIT_GONE.test(why)) return 'gone';
+  return 'unknown';                         // 429, 5xx, and anything new
+}
+
 /** Edit a bot message in place (approval outcome, pin refresh). Skips identical content. */
-export async function editText(chatId: string | number, messageId: number, text: string, keyboard?: { text: string; callback_data?: string; url?: string }[][]): Promise<boolean> {
-  const j = await botRaw('editMessageText', {
+export async function editText(chatId: string | number, messageId: number, text: string, keyboard?: { text: string; callback_data?: string; url?: string }[][]): Promise<EditOutcome> {
+  return editOutcome(await botRaw('editMessageText', {
     chat_id: chatId, message_id: messageId, text: text.slice(0, 4000), parse_mode: 'HTML',
     ...(keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {}),
-  });
-  if (!j) return false;
-  if (j.ok) return true;
-  // "message is not modified" means the panel already says exactly this.
-  // Reading it as a failure made refreshPin fall through to posting a BRAND
-  // NEW pinned message, which is how a free surface turns into spam. Only the
-  // real failures — message deleted, chat gone — should trigger a repost.
-  return /not modified/i.test(j.description ?? '');
+  }));
 }
 
 export async function pinMessage(chatId: string | number, messageId: number): Promise<void> {
